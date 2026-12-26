@@ -22,10 +22,19 @@ feat_cols = bundle["feat_cols"]
 if "feedback_log" not in st.session_state:
     st.session_state.feedback_log = []
 
+ACTIONS = {
+    "Routine Reading": "Routine review / continue monitoring.",
+    "Uncertain Reading": "Repeat reading under standardized conditions before clinical interpretation.",
+    "Heat-Context Affected": "Context flag only (heat may raise or lower BP). Repeat under standardized indoor conditions.",
+    "Activity-Context Affected": "Reading may be affected by recent activity — repeat after ≥5 minutes rest.",
+    "Repeat Measurement Recommended": "Measurement conditions suboptimal — repeat under standard conditions.",
+    "Doctor-Report Event": "Escalate to physician for clinical review.",
+}
+
 st.title("RELIABP: BP Event Reliability & Classification Dashboard")
 st.caption(
-    "Synthetic 30,000-event dataset · TRL 4 prototype · "
-    "For clinician review only, not a diagnostic device"
+    "Synthetic 30,000-event dataset (rule-based simulation) · TRL 4 prototype · "
+    "For clinician review only, not a diagnostic or emergency device"
 )
 
 tab1, tab2, tab3 = st.tabs(
@@ -69,7 +78,7 @@ with tab1:
         st.divider()
         st.subheader("Symptoms & Clinical Context")
         st.caption(
-            "Rule-based clinical context layer — informs triage and summary only; "
+            "Rule-based clinical context layer — informs triage, safety overrides, and summary only; "
             "not part of the trained classifier."
         )
 
@@ -114,8 +123,8 @@ with tab1:
     with col2:
         st.subheader("2. Measurement-Quality Checklist (Full 9 Items)")
         st.caption(
-            "Full clinical checklist shown for interpretation. "
-            "The trained classifier uses the 4-item subset recorded in the synthetic dataset."
+            "Full 9-item clinical checklist shown for interpretation. "
+            "The trained classifier uses the 4-item subset recorded in the synthetic training dataset."
         )
 
         chk_cuff = st.checkbox("1. Correct cuff size for arm circumference", True)
@@ -129,15 +138,8 @@ with tab1:
         chk_stim = st.checkbox("9. No recent caffeine, exercise, smoking, or alcohol", True)
 
         checklist_items = [
-            chk_cuff,
-            chk_bare,
-            chk_arm,
-            chk_back,
-            chk_feet,
-            chk_legs,
-            chk_talk,
-            chk_rest,
-            chk_stim,
+            chk_cuff, chk_bare, chk_arm, chk_back, chk_feet,
+            chk_legs, chk_talk, chk_rest, chk_stim,
         ]
 
         mqs_full = (sum(int(x) for x in checklist_items) / 9) * 100
@@ -149,7 +151,7 @@ with tab1:
         else:
             mqs_band = "Repeat measurement recommended"
 
-        st.metric("Full 9-item MQS", f"{mqs_full:.0f} / 100")
+        st.metric("Full 9-item Clinical MQS", f"{mqs_full:.0f} / 100")
         st.info(f"Interpretation: **{mqs_band}**")
 
         # 4-item subset aligned to trained model
@@ -209,11 +211,15 @@ with tab1:
         X = pd.DataFrame([row])[feat_cols]
 
         st.subheader("3. Model Prediction")
-        model_name = st.selectbox("Choose model", list(models.keys()), index=1)
+        model_name = st.selectbox(
+            "Choose model",
+            list(models.keys()),
+            index=1,  # Default to Random Forest (highest accuracy)
+            help="Random Forest achieved highest held-out accuracy (92.4%). Decision Tree was used in the initial client-side HTML prototype."
+        )
         model = models[model_name]
 
         X_in = scaler.transform(X) if model_name == "ANN (MLP)" else X
-
         pred = model.predict(X_in)[0]
         probs = model.predict_proba(X_in)[0]
         classes = model.classes_
@@ -223,7 +229,6 @@ with tab1:
         )
         prob_df["Probability"] = prob_df["Probability"].map(lambda x: f"{x*100:.1f}%")
 
-        st.success(f"Predicted category: **{pred}**")
         st.dataframe(prob_df, use_container_width=True)
 
         # Transparent threshold baseline
@@ -238,83 +243,97 @@ with tab1:
         else:
             base_pred = "Routine Reading"
 
-        st.info(
-            f"Simple rule baseline predicts: **{base_pred}** "
-            f"(overall baseline accuracy on test set: 48.0%)"
-        )
-
-        # Rule-based triage layer
-        severe_crisis = systolic >= 180 or diastolic >= 120
-        pregnancy_bp_flag = cond_preg and (systolic >= 140 or diastolic >= 90)
+        # ============================================================
+        # HARD CLINICAL SAFETY OVERRIDES (precede ML & context labels)
+        # ============================================================
+        severe_crisis = (systolic >= 180) or (diastolic >= 120)
+        diastolic_crisis = (diastolic >= 120)
+        red_flags = len(symptoms) > 0
+        pregnancy_urgent = cond_preg and (systolic >= 140 or diastolic >= 90)
         uncontrolled_med_high = (
             med_status == "Prescribed — missed / uncontrolled"
             and (systolic >= 160 or diastolic >= 100)
         )
 
-        if symptoms and (severe_crisis or pred == "Doctor-Report Event"):
-            triage_level = "Immediate"
-            triage_reason = f"{', '.join(symptoms)} with a severe reading"
-        elif (
-            symptoms
-            or severe_crisis
-            or pred == "Doctor-Report Event"
-            or pregnancy_bp_flag
-            or uncontrolled_med_high
-        ):
-            triage_level = "Urgent"
-            reasons = []
-            if symptoms:
-                reasons.append(", ".join(symptoms))
-            if severe_crisis:
-                reasons.append("SBP ≥ 180 or DBP ≥ 120")
-            if pred == "Doctor-Report Event":
-                reasons.append("model flagged Doctor-Report Event")
-            if pregnancy_bp_flag:
-                reasons.append("pregnancy with BP ≥ 140/90")
-            if uncontrolled_med_high:
-                reasons.append("uncontrolled medication with high BP")
-            triage_reason = "; ".join(reasons)
-        elif pred == "Repeat Measurement Recommended" or mqs_full < 50:
-            triage_level = "Repeat / Reassess"
-            triage_reason = "Suboptimal measurement quality or model recommendation to repeat"
-        else:
-            triage_level = "Routine"
-            triage_reason = "No red-flag symptoms, no crisis reading, no escalation flag"
+        override_active = False
+        override_reasons = []
 
-        # 3-bucket clinical action view
-        if triage_level in ["Immediate", "Urgent"]:
+        if severe_crisis:
+            override_active = True
+            override_reasons.append(
+                f"Crisis threshold met (SBP ≥ 180 or DBP ≥ 120; current {systolic}/{diastolic} mmHg)"
+            )
+        if red_flags and (severe_crisis or systolic >= 140 or diastolic >= 90):
+            override_active = True
+            override_reasons.append(f"Red-flag symptoms ({', '.join(symptoms)}) with elevated BP")
+        elif red_flags and not severe_crisis:
+            # Even without high BP, chest pain/SOB/neuro symptoms require urgent clinician review
+            override_active = True
+            override_reasons.append(f"Red-flag symptoms reported ({', '.join(symptoms)})")
+        if pregnancy_urgent:
+            override_active = True
+            override_reasons.append("Pregnancy with BP ≥ 140/90 mmHg")
+        if uncontrolled_med_high:
+            override_active = True
+            override_reasons.append("Missed/uncontrolled medication with SBP ≥ 160 or DBP ≥ 100")
+
+        if override_active:
+            final_label = "Doctor-Report Event (Safety Override)"
             action_bucket = "ESCALATE NOW"
-        elif triage_level == "Repeat / Reassess":
-            action_bucket = "REPEAT / REASSESS"
+            if severe_crisis and red_flags:
+                triage_level = "Immediate"
+            elif severe_crisis or red_flags or pregnancy_urgent:
+                triage_level = "Urgent" if not (severe_crisis and red_flags) else "Immediate"
+            else:
+                triage_level = "Urgent"
+            triage_reason = "; ".join(override_reasons)
+            recommended_action = "ESCALATE TO PHYSICIAN NOW — do not rely on routine/repeat classification alone."
         else:
-            action_bucket = "ROUTINE / TRACK"
+            final_label = pred
+            recommended_action = ACTIONS.get(pred, "Clinician review.")
+            if pred == "Doctor-Report Event":
+                action_bucket = "ESCALATE NOW"
+                triage_level = "Urgent"
+                triage_reason = "ML model flagged Doctor-Report Event (synthetic label definition SBP ≥ 180)"
+            elif pred == "Repeat Measurement Recommended" or mqs_full < 50:
+                action_bucket = "REPEAT / REASSESS"
+                triage_level = "Repeat / Reassess"
+                triage_reason = "Suboptimal measurement quality or model recommendation to repeat"
+            else:
+                action_bucket = "ROUTINE / TRACK"
+                triage_level = "Routine"
+                triage_reason = "No red-flag symptoms, no crisis threshold, and no override trigger"
 
+        # Display raw ML prediction + safety override clearly
+        if override_active:
+            st.error(f"🚨 SAFETY OVERRIDE ACTIVE: **{final_label}**\n\nReasons: {triage_reason}")
+            st.caption(f"Raw ML prediction ({model_name}): **{pred}** — overridden by clinical safety rules.")
+        else:
+            st.success(f"Predicted category: **{final_label}** (Model: {model_name})")
+
+        st.info(
+            f"Simple rule baseline predicts: **{base_pred}** "
+            f"(overall baseline accuracy on test set: 48.0%)"
+        )
+
+        # Display action bucket & triage
         if triage_level == "Immediate":
-            st.error(
-                f"🚨 Action bucket: **{action_bucket}** | Triage: **{triage_level}** — {triage_reason}. Escalate immediately."
-            )
+            st.error(f"🚨 Action bucket: **{action_bucket}** | Triage: **{triage_level}** — {triage_reason}.")
         elif triage_level == "Urgent":
-            st.warning(
-                f"⚠️ Action bucket: **{action_bucket}** | Triage: **{triage_level}** — {triage_reason}. Clinician review required."
-            )
+            st.warning(f"⚠️ Action bucket: **{action_bucket}** | Triage: **{triage_level}** — {triage_reason}.")
         elif triage_level == "Repeat / Reassess":
-            st.info(
-                f"🔁 Action bucket: **{action_bucket}** | Triage: **{triage_level}** — {triage_reason}."
-            )
+            st.info(f"🔁 Action bucket: **{action_bucket}** | Triage: **{triage_level}** — {triage_reason}.")
         else:
-            st.success(
-                f"✅ Action bucket: **{action_bucket}** | Triage: **{triage_level}** — {triage_reason}."
-            )
+            st.success(f"✅ Action bucket: **{action_bucket}** | Triage: **{triage_level}** — {triage_reason}.")
 
-        # Additional safety notes
-        if diastolic >= 120:
+        if diastolic_crisis:
             st.warning(
-                "⚠️ Diastolic ≥ 120 mmHg: clinical crisis threshold, even if the trained model did not flag Doctor-Report."
+                "⚠️ Diastolic BP ≥ 120 mmHg alone meets clinical hypertensive crisis criteria, "
+                "even when systolic BP < 180 mmHg."
             )
         if pred == "Doctor-Report Event" and not severe_crisis:
             st.warning(
-                "⚠️ Model flagged Doctor-Report Event. Note: synthetic training labels define "
-                "Doctor-Report by SBP ≥ 180 mmHg."
+                "⚠️ Model flagged Doctor-Report Event. Synthetic training labels define Doctor-Report by SBP ≥ 180 mmHg."
             )
 
         # Doctor-Ready Summary
@@ -332,29 +351,30 @@ with tab1:
 - **Symptoms:** {sym_text}
 - **Pre-existing conditions:** {cond_text}
 - **Medication status:** {med_status}
-- **Predicted category:** {pred}
+- **Raw ML prediction:** {pred} ({model_name})
+- **Final category / override:** {final_label}
 - **Rule baseline:** {base_pred}
 - **Action bucket:** {action_bucket}
 - **Triage suggestion:** {triage_level} — {triage_reason}
-- **Recommended action:** Clinician review; repeat measurement if quality is low; escalate if crisis criteria or symptoms are present.
+- **Recommended action:** {recommended_action}
 """
         )
 
-    # Clinician Feedback Mechanism (Full width under columns)
+    # Clinician Feedback Mechanism
     st.divider()
     st.subheader("5. Clinician Feedback")
     st.caption(
-        "Was the predicted category correct? Feedback is logged for this session "
+        "Was the predicted/final category correct? Feedback is logged for this session "
         "and exported as CSV to support future retraining."
     )
 
     fb_choice = st.radio(
-        "Was the predicted category correct?",
+        "Was the final category correct?",
         ["— select —", "✓ Correct", "✕ Incorrect"],
         horizontal=True,
     )
 
-    corrected_label = pred
+    corrected_label = final_label
     if fb_choice == "✕ Incorrect":
         corrected_label = st.selectbox(
             "Correct label in your judgment",
@@ -382,7 +402,9 @@ with tab1:
                     "timestamp": pd.Timestamp.now().isoformat(timespec="seconds"),
                     "reading": f"{systolic}/{diastolic}",
                     "model": model_name,
-                    "predicted": pred,
+                    "raw_predicted": pred,
+                    "final_label": final_label,
+                    "override_active": override_active,
                     "correct": fb_choice == "✓ Correct",
                     "corrected_label": None if fb_choice == "✓ Correct" else corrected_label,
                     "comment": fb_comment.strip() or None,
@@ -443,6 +465,15 @@ with tab2:
 
     st.dataframe(perf, use_container_width=True)
 
+    st.caption(
+        "Training details: 30,000 synthetic events; 80/20 stratified split (24,000 train / 6,000 test); "
+        "StandardScaler fitted on training split only; 5-fold cross-validation. "
+        "Decision Tree: max_depth=8, min_samples_leaf=25, class_weight='balanced'. "
+        "Random Forest: 200 trees, max_depth=12, min_samples_leaf=10, class_weight='balanced'. "
+        "ANN: two hidden layers (64, 32), early stopping. "
+        "The initial client-side HTML prototype used the exported Decision Tree; the rebuilt Streamlit app defaults to Random Forest."
+    )
+
     st.subheader("Class Distribution (n = 30,000)")
     dist = pd.DataFrame(
         [
@@ -480,12 +511,14 @@ with tab3:
     st.markdown(
         """
 - **TRL 4 prototype**: validated on synthetic data under controlled conditions.
-- **Synthetic dataset**: 30,000 generated events; Doctor-Report = 108 events (~0.36%). Test set has ~21 Doctor-Report cases.
+- **Synthetic dataset**: 30,000 generated events (rule-based simulation; no real patient data); Doctor-Report = 108 events (~0.36%). Test set has ~21 Doctor-Report cases.
 - **9-item MQS restored**: full clinical checklist; however, the trained classifier uses only the 4-item subset available in the synthetic dataset (posture, arm support, rest, talking). Cuff size, bare arm, feet flat, legs uncrossed, and recent stimulants are scored in the prototype MQS but were not model features.
 - **Symptoms, pre-existing conditions, and medication status**: handled by a rule-based clinical context/triage layer, not the trained classifier.
-- **Doctor-Report definition**: in the current synthetic labels, Doctor-Report is defined by systolic BP ≥ 180 mmHg. Diastolic ≥ 120 alone does not trigger the trained label and is handled by a separate rule-based warning.
+- **Doctor-Report definition**: in the current synthetic labels, Doctor-Report is defined by systolic BP ≥ 180 mmHg. Diastolic ≥ 120 alone does not trigger the trained label and is handled by a separate **hard safety override** warning.
+- **Safety overrides**: SBP ≥ 180 or DBP ≥ 120, red-flag symptoms, and pregnancy with BP ≥ 140/90 take precedence over ML/context labels.
+- **Heat interpretation**: Heat effects on BP are bidirectional (vasodilation may lower BP; dehydration/medication effects may destabilize). "Heat-Context Affected" is a context flag prompting standardized repeat measurement, not a claim that heat always raises BP.
 - **Not a diagnostic device**: single readings should not be used for diagnosis; home BP protocols and clinical risk assessment remain required.
-- **Heat labels are contextual hypotheses**, not physiological diagnoses; hydration, core temperature, acclimatization, and medication effects are not measured.
+- **Clinician evaluation**: 7 clinicians participated in demonstrations/discussions; 3 completed the structured survey (n = 3). Findings are exploratory and preliminary.
 - **Decision support, not replacement**: clinician remains in the loop.
 
 **Success criteria for future validation**
@@ -493,5 +526,8 @@ with tab3:
 - Clinical: Doctor-Report sensitivity/specificity against full crisis criteria; clinician agreement κ ≥ 0.6; reduced false reassurance.
 - Operational: acceptable alert burden (<15% routine readings flagged); workflow time reduction.
 - Implementation: EMR integration feasibility, privacy compliance, prospective outcome evaluation.
+
+**Research contribution & AI disclosure**
+- A.M.S. designed the prototype, generated the synthetic dataset, trained/evaluated models, analyzed results, and drafted the manuscript. Dr. A.A. supervised the project. Generative AI tools were used for coding/editing assistance; all outputs were verified by the author.
 """
     )
